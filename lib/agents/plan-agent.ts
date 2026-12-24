@@ -29,6 +29,7 @@ export async function parseTasksWithGemini(prompt: string): Promise<PlanResponse
     - priority: "low", "medium", or "high"
     - earliestStart: String (HH:mm format, default to "08:00")
     - electricityRequired: Boolean (default true)
+    - assumptions: array of short strings, one for every value you guessed because the user did not say it (empty array if none)
 
     If details are missing, make reasonable assumptions:
     - Default duration: 30 mins

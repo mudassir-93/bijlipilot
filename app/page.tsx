@@ -1,16 +1,18 @@
 "use client";
 
 import { useEffect, useMemo, useState, useTransition } from "react";
-import { Download } from "lucide-react";
+import { Download, Trash2 } from "lucide-react";
 import { scheduleTasks } from "@/lib/scheduler";
 import { monitorOutages, verifyOutages } from "@/lib/agents/data-agent";
 import { expandOutages } from "@/lib/simulation";
 import { buildIcs } from "@/lib/ics";
-import { PlanResponseSchema, type Task, type UserPreferences } from "@/lib/types";
+import { PlanResponseSchema, type Fix, type Task, type UserPreferences } from "@/lib/types";
 import { OutageRecord, PLAN_DATE } from "@/data/fixtures";
 import { DayBar } from "@/components/day-bar";
 import { AgentTrace, type TraceStep } from "@/components/agent-trace";
 import { powerWindows } from "@/lib/windows";
+import { addPrepTasks } from "@/lib/agents/prep-agent";
+import { planScore, stressTest } from "@/lib/agents/risk-agent";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -32,6 +34,7 @@ export default function Page() {
   const [source, setSource] = useState<"gemini" | "basic" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [simulate, setSimulate] = useState(false);
+  const [autoPrep, setAutoPrep] = useState(true);
   const [prefs, setPrefs] = useState<UserPreferences>({
     feeder: "HINGORABAD",
     availableStart: "08:00",
@@ -53,7 +56,16 @@ export default function Page() {
     return simulate ? expandOutages(own) : own;
   }, [allOutages, prefs.feeder, simulate]);
 
-  const schedule = useMemo(() => scheduleTasks(tasks, feederOutages, prefs), [tasks, feederOutages, prefs]);
+  const planTasks = useMemo(
+    () => (autoPrep ? addPrepTasks(tasks, feederOutages, prefs) : tasks),
+    [autoPrep, tasks, feederOutages, prefs]
+  );
+  const schedule = useMemo(() => scheduleTasks(planTasks, feederOutages, prefs), [planTasks, feederOutages, prefs]);
+  const risk = useMemo(
+    () => (schedule.length > 0 && feederOutages.length > 0 && !prefs.hasBackup ? stressTest(planTasks, feederOutages, prefs, schedule) : null),
+    [planTasks, feederOutages, prefs, schedule]
+  );
+  const score = planScore(schedule);
   const placed = schedule.filter((t) => t.status === "scheduled").sort((a, b) => a.startTime.localeCompare(b.startTime));
   const failed = schedule.filter((t) => t.status !== "scheduled");
 
@@ -73,6 +85,14 @@ export default function Page() {
       name: "Schedule",
       detail: schedule.length === 0 ? "waiting for tasks" : `${placed.length} placed, ${failed.length} not placed, using ${feederOutages.length} outage window(s)`,
     },
+    {
+      name: "Prep",
+      detail: !autoPrep ? "turned off" : planTasks.some((t) => t.auto) ? "added a charge-devices task before the outage" : "no prep task needed",
+    },
+    {
+      name: "Stress test",
+      detail: risk === null ? "skipped (no outage or backup power)" : risk.survives ? "plan holds if the outage runs 1 hour late" : `${risk.items.length} task(s) at risk if the outage runs 1 hour late`,
+    },
     { name: "Act", detail: placed.length > 0 ? "calendar file with outage reminders is ready" : "nothing to export yet" },
   ];
 
@@ -88,12 +108,21 @@ export default function Page() {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error ?? "Request failed.");
         const parsed = PlanResponseSchema.parse(data);
-        setTasks(parsed.tasks);
+        setTasks(parsed.tasks.map((t, i) => ({ ...t, id: `t${i}` })));
         setSource(parsed.source ?? null);
       } catch (e) {
         setError(e instanceof Error ? e.message : "Something went wrong.");
       }
     });
+  }
+
+  function updateTask(id: string | undefined, patch: Partial<Task>) {
+    setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch, assumptions: [] } : t)));
+  }
+
+  function applyFix(id: string | undefined, fix: Fix) {
+    if (fix.kind === "backup") setPrefs((p) => ({ ...p, hasBackup: true }));
+    else updateTask(id, fix.kind === "deadline" ? { deadline: fix.deadline } : { duration: fix.duration });
   }
 
   function handleDownload() {
@@ -153,6 +182,10 @@ export default function Page() {
                 <Switch id="backup" checked={prefs.hasBackup} onCheckedChange={(c) => setPrefs({ ...prefs, hasBackup: c })} />
               </div>
               <div className="flex items-center justify-between">
+                <Label htmlFor="prep">Let the agent add a charge-devices task</Label>
+                <Switch id="prep" checked={autoPrep} onCheckedChange={setAutoPrep} />
+              </div>
+              <div className="flex items-center justify-between">
                 <Label htmlFor="sim">What if the outage starts 2 hours earlier?</Label>
                 <Switch id="sim" checked={simulate} onCheckedChange={setSimulate} />
               </div>
@@ -193,6 +226,59 @@ export default function Page() {
               )}
             </CardContent>
           </Card>
+
+          {tasks.length > 0 && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Check what I understood</CardTitle>
+                <CardDescription>Change anything that is wrong. The plan updates at once.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {tasks.map((t) => (
+                  <div key={t.id} className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-medium">{t.title}</p>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`Remove ${t.title}`}
+                        onClick={() => setTasks((prev) => prev.filter((x) => x.id !== t.id))}
+                      >
+                        <Trash2 />
+                      </Button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-xs" htmlFor={`d-${t.id}`}>Minutes</Label>
+                        <Input
+                          id={`d-${t.id}`}
+                          type="number"
+                          min={1}
+                          max={720}
+                          value={t.duration}
+                          onChange={(e) => updateTask(t.id, { duration: Math.max(1, Math.min(720, Number(e.target.value) || 1)) })}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs" htmlFor={`l-${t.id}`}>Finish by</Label>
+                        <Input
+                          id={`l-${t.id}`}
+                          type="time"
+                          value={t.deadline}
+                          onChange={(e) => e.target.value && updateTask(t.id, { deadline: e.target.value })}
+                        />
+                      </div>
+                    </div>
+                    {t.assumptions?.map((a) => (
+                      <p key={a} className="text-xs text-muted-foreground">
+                        Assumed: {a}
+                      </p>
+                    ))}
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          )}
         </div>
 
         <Card>
@@ -219,6 +305,31 @@ export default function Page() {
           <CardContent className="space-y-6">
             <DayBar outages={feederOutages} tasks={schedule} />
 
+            {schedule.length > 0 && (
+              <div className="rounded-md border p-3 text-sm">
+                <p>
+                  <span className="font-medium">{score}% of your task priority fits.</span>{" "}
+                  <span className="text-muted-foreground">High counts 3, medium 2, low 1.</span>
+                </p>
+                {risk && (
+                  <div className="mt-2">
+                    <p className="font-medium">If the outage ends 1 hour late</p>
+                    {risk.survives ? (
+                      <p className="text-muted-foreground">Nothing changes. This plan has slack.</p>
+                    ) : (
+                      <ul className="mt-1 space-y-0.5 text-muted-foreground">
+                        {risk.items.map((r) => (
+                          <li key={r.title}>
+                            {r.title}: {r.was} → {r.now ?? "no longer fits"}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {schedule.length === 0 ? (
               <p className="py-8 text-center text-sm text-muted-foreground">Add tasks on the left to see a plan.</p>
             ) : (
@@ -228,15 +339,17 @@ export default function Page() {
                     <AlertTitle>{failed.length === 1 ? "1 task does not fit" : `${failed.length} tasks do not fit`}</AlertTitle>
                     <AlertDescription>
                       {failed.map((t) => (
-                        <div key={t.title} className="mt-1">
+                        <div key={t.id ?? t.title} className="mt-1">
                           <p>
                             {t.title} (by {t.deadline}): {t.conflictReason}
                           </p>
-                          {t.suggestions?.map((s) => (
-                            <p key={s} className="text-xs">
-                              → {s}
-                            </p>
-                          ))}
+                          <div className="mt-1 flex flex-wrap gap-2">
+                            {t.fixes?.map((f) => (
+                              <Button key={f.label} variant="outline" size="xs" onClick={() => applyFix(t.id, f)}>
+                                {f.kind === "backup" ? "I have backup power" : f.kind === "deadline" ? `Deadline ${f.deadline}` : `${f.duration} min`}
+                              </Button>
+                            ))}
+                          </div>
                         </div>
                       ))}
                     </AlertDescription>
@@ -244,7 +357,7 @@ export default function Page() {
                 )}
                 <ul className="divide-y rounded-md border">
                   {placed.map((t, i) => (
-                    <li key={i} className="flex items-center justify-between gap-3 p-3">
+                    <li key={t.id ?? i} className="flex items-center justify-between gap-3 p-3">
                       <div>
                         <p className="text-sm font-medium">{t.title}</p>
                         <p className="text-xs text-muted-foreground">
@@ -254,6 +367,7 @@ export default function Page() {
                         {t.note && <p className="text-xs text-muted-foreground">{t.note}</p>}
                       </div>
                       <div className="flex items-center gap-2">
+                        {t.auto && <Badge variant="outline">added by agent</Badge>}
                         <Badge variant={t.priority === "high" ? "default" : "secondary"}>{t.priority}</Badge>
                         <span className="text-sm tabular-nums">
                           {t.startTime}–{t.endTime}

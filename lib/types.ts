@@ -3,12 +3,17 @@ import { z } from "zod";
 const Time = z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/, "Use HH:mm");
 
 export const TaskSchema = z.object({
+  id: z.string().optional(),
   title: z.string().min(1).max(120),
   duration: z.number().int().min(1).max(720).describe("Duration in minutes"),
   deadline: Time.describe("Time in HH:mm format"),
   priority: z.enum(["low", "medium", "high"]).default("medium"),
   earliestStart: Time.describe("Time in HH:mm format").default("08:00"),
   electricityRequired: z.boolean().default(true),
+  /** Things the parser guessed because the user did not say. */
+  assumptions: z.array(z.string()).optional(),
+  /** True for tasks the agent added itself. */
+  auto: z.boolean().optional(),
 });
 
 export const PlanResponseSchema = z.object({
@@ -20,6 +25,13 @@ export const PlanResponseSchema = z.object({
 export type Task = z.infer<typeof TaskSchema>;
 export type PlanResponse = z.infer<typeof PlanResponseSchema>;
 
+export interface Fix {
+  kind: "backup" | "deadline" | "shorten";
+  label: string;
+  deadline?: string;
+  duration?: number;
+}
+
 export interface ScheduledTask extends Task {
   startTime: string; // HH:mm
   endTime: string;   // HH:mm
@@ -29,6 +41,8 @@ export interface ScheduledTask extends Task {
   note?: string;
   /** What could change to make an impossible task fit. */
   suggestions?: string[];
+  /** Same options as `suggestions`, in a form the UI can apply. */
+  fixes?: Fix[];
 }
 
 export interface UserPreferences {

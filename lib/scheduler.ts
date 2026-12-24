@@ -1,4 +1,4 @@
-import { Task, ScheduledTask, UserPreferences } from "./types";
+import { Task, ScheduledTask, UserPreferences, Fix } from "./types";
 import { OutageRecord } from "@/data/fixtures";
 import { toHHmm, toMinutes } from "./time";
 
@@ -23,8 +23,16 @@ function findSlot(blockers: Interval[], lower: number, upper: number, duration: 
   return null;
 }
 
-function impossible(task: Task, reason: string, suggestions: string[] = []): ScheduledTask {
-  return { ...task, startTime: "", endTime: "", status: "impossible", conflictReason: reason, suggestions };
+function impossible(task: Task, reason: string, fixes: Fix[] = []): ScheduledTask {
+  return {
+    ...task,
+    startTime: "",
+    endTime: "",
+    status: "impossible",
+    conflictReason: reason,
+    suggestions: fixes.map((f) => f.label),
+    fixes,
+  };
 }
 
 /**
@@ -85,26 +93,30 @@ export function scheduleTasks(
     }
 
     // Not placeable: find out which single change would fix it.
-    const suggestions: string[] = [];
+    const fixes: Fix[] = [];
     if (mustAvoidOutage) {
       const noOutage = findSlot(placed, lower, upper, task.duration);
-      if (noOutage) suggestions.push(`Works with backup power (${fmt(noOutage)}).`);
+      if (noOutage) fixes.push({ kind: "backup", label: `Works with backup power (${fmt(noOutage)}).` });
     }
     const later = findSlot(withOutages, lower, availEnd, task.duration);
     if (later && later.end > deadline) {
-      suggestions.push(`Move the deadline to ${toHHmm(later.end)} or later to fit at ${fmt(later)}.`);
+      fixes.push({
+        kind: "deadline",
+        label: `Move the deadline to ${toHHmm(later.end)} or later to fit at ${fmt(later)}.`,
+        deadline: toHHmm(later.end),
+      });
     }
     const shorter = [45, 30, 15].find(
       (d) => d < task.duration && findSlot(withOutages, lower, upper, d) !== null
     );
-    if (shorter) suggestions.push(`Shorten it to ${shorter} min to fit.`);
+    if (shorter) fixes.push({ kind: "shorten", label: `Shorten it to ${shorter} min to fit.`, duration: shorter });
 
     return impossible(
       task,
       mustAvoidOutage
         ? "No free slot before the deadline that avoids the outage."
         : "No free slot before the deadline inside your available hours.",
-      suggestions
+      fixes
     );
   });
 }

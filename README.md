@@ -15,6 +15,7 @@ BijliPilot is a utility for students and households in Karachi to manage their d
 - **Hingorabad Demo Case:** Pre-loaded with the 10:00–17:00 outage window for Dec 25.
 - **Conflict Handling:** If a 30-min task is due at 2 PM but the power is out from 10 AM to 5 PM, it warns you and offers a slot before the outage starts.
 - **Simulation Mode:** Test how your schedule breaks if an outage is expanded (e.g., starting at 08:00 instead of 10:00).
+- **Agent loop:** parse (with listed assumptions) → add prep task → schedule → stress test (outage 1 h late) → repair with one-click fixes → export `.ics` with outage alarms. See `PITCH.md`.
 - **Gap filling:** Lower-priority tasks use free time that higher-priority tasks leave open.
 
 ## 💻 Tech Implementation
