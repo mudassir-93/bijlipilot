@@ -1,92 +1,87 @@
-import { addMinutes, format, isAfter, isBefore, parse, startOfDay } from "date-fns";
 import { Task, ScheduledTask, UserPreferences } from "./types";
 import { OutageRecord } from "@/data/fixtures";
+import { toHHmm, toMinutes } from "./time";
+
+interface Interval {
+  start: number;
+  end: number;
+}
+
+const PRIORITY_ORDER = { high: 0, medium: 1, low: 2 } as const;
+
+const overlaps = (a: Interval, b: Interval) => a.start < b.end && a.end > b.start;
+
+function impossible(task: Task, reason: string): ScheduledTask {
+  return { ...task, startTime: "", endTime: "", status: "impossible", conflictReason: reason };
+}
 
 /**
- * Deterministic scheduling function to allocate non-overlapping time slots 
- * outside known outage intervals, within availability and before deadline.
+ * Places each task in the earliest free slot that:
+ *  - lies inside the user's availability window,
+ *  - starts at or after the task's earliestStart,
+ *  - ends at or before the task's deadline,
+ *  - does not overlap a task already placed,
+ *  - does not overlap an outage (only if the task needs electricity and there is no backup).
+ *
+ * Tasks are handled by priority, then deadline. A later task may use a gap
+ * that an earlier, higher-priority task left free.
+ * Results are returned in that handling order.
  */
 export function scheduleTasks(
   tasks: Task[],
   outages: OutageRecord[],
   prefs: UserPreferences
 ): ScheduledTask[] {
-  const scheduled: ScheduledTask[] = [];
-  const baseDate = parse("2026-12-25", "yyyy-MM-dd", new Date());
-  
-  // Sort tasks by priority (high first) and then deadline
-  const sortedTasks = [...tasks].sort((a, b) => {
-    const priorityOrder = { high: 0, medium: 1, low: 2 };
-    if (priorityOrder[a.priority] !== priorityOrder[b.priority]) {
-      return priorityOrder[a.priority] - priorityOrder[b.priority];
-    }
-    return a.deadline.localeCompare(b.deadline);
-  });
+  const availStart = toMinutes(prefs.availableStart);
+  const availEnd = toMinutes(prefs.availableEnd);
+  const outageIntervals: Interval[] = outages
+    .map((o) => ({ start: toMinutes(o.start), end: toMinutes(o.end) }))
+    .filter((i) => !Number.isNaN(i.start) && !Number.isNaN(i.end) && i.end > i.start);
 
-  const availabilityStart = parse(prefs.availableStart, "HH:mm", baseDate);
-  const availabilityEnd = parse(prefs.availableEnd, "HH:mm", baseDate);
-  
-  let currentPointer = availabilityStart;
+  const placed: Interval[] = [];
+  const sorted = [...tasks].sort(
+    (a, b) =>
+      PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority] ||
+      toMinutes(a.deadline) - toMinutes(b.deadline)
+  );
 
-  for (const task of sortedTasks) {
-    let found = false;
-    let taskPointer = parse(task.earliestStart, "HH:mm", baseDate);
-    
-    // Ensure we don't start before the general pointer or user availability
-    if (isBefore(taskPointer, currentPointer)) {
-      taskPointer = currentPointer;
+  return sorted.map((task) => {
+    const earliest = toMinutes(task.earliestStart);
+    const deadline = toMinutes(task.deadline);
+    if ([availStart, availEnd, earliest, deadline].some(Number.isNaN) || task.duration <= 0) {
+      return impossible(task, "Task or availability time is invalid.");
     }
 
-    const taskDeadline = parse(task.deadline, "HH:mm", baseDate);
+    const blockers: Interval[] = [...placed];
+    const mustAvoidOutage = task.electricityRequired && !prefs.hasBackup;
+    if (mustAvoidOutage) blockers.push(...outageIntervals);
 
-    while (isBefore(addMinutes(taskPointer, task.duration), taskDeadline) && !isAfter(addMinutes(taskPointer, task.duration), availabilityEnd)) {
-      const taskEnd = addMinutes(taskPointer, task.duration);
-      
-      // Check for power outage overlap if electricity is required and user has no backup
-      const hasConflict = !prefs.hasBackup && task.electricityRequired && outages.some(outage => {
-        const outageStart = parse(outage.start, "HH:mm", baseDate);
-        const outageEnd = parse(outage.end, "HH:mm", baseDate);
-        
-        // Overlap check: (StartA < EndB) and (EndA > StartB)
-        return isBefore(taskPointer, outageEnd) && isAfter(taskEnd, outageStart);
-      });
+    const lowerBound = Math.max(earliest, availStart);
+    const upperBound = Math.min(deadline, availEnd);
 
-      if (!hasConflict) {
-        scheduled.push({
-          ...task,
-          startTime: format(taskPointer, "HH:mm"),
-          endTime: format(taskEnd, "HH:mm"),
-          status: "scheduled",
-        });
-        currentPointer = taskEnd;
-        found = true;
-        break;
-      }
+    // Candidate starts: the lower bound, plus the end of every blocker.
+    const candidates = [lowerBound, ...blockers.map((b) => b.end)]
+      .filter((s) => s >= lowerBound)
+      .sort((a, b) => a - b);
 
-      // If conflict, move pointer to the end of the conflicting outage
-      const conflictingOutage = outages.find(outage => {
-        const outageStart = parse(outage.start, "HH:mm", baseDate);
-        const outageEnd = parse(outage.end, "HH:mm", baseDate);
-        return isBefore(taskPointer, outageEnd) && isAfter(taskEnd, outageStart);
-      });
-
-      if (conflictingOutage) {
-        taskPointer = parse(conflictingOutage.end, "HH:mm", baseDate);
-      } else {
-        taskPointer = addMinutes(taskPointer, 15); // Increment if no specific outage found but conflict exists
-      }
-    }
-
-    if (!found) {
-      scheduled.push({
+    for (const start of candidates) {
+      const slot = { start, end: start + task.duration };
+      if (slot.end > upperBound) break;
+      if (blockers.some((b) => overlaps(slot, b))) continue;
+      placed.push(slot);
+      return {
         ...task,
-        startTime: "",
-        endTime: "",
-        status: "impossible",
-        conflictReason: "No feasible slot found before deadline considering power outages.",
-      });
+        startTime: toHHmm(slot.start),
+        endTime: toHHmm(slot.end),
+        status: "scheduled" as const,
+      };
     }
-  }
 
-  return scheduled;
+    return impossible(
+      task,
+      mustAvoidOutage
+        ? "No free slot before the deadline that avoids the outage."
+        : "No free slot before the deadline inside your available hours."
+    );
+  });
 }

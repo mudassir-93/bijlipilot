@@ -1,17 +1,20 @@
 import { z } from "zod";
 
+const Time = z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/, "Use HH:mm");
+
 export const TaskSchema = z.object({
-  title: z.string(),
-  duration: z.number().describe("Duration in minutes"),
-  deadline: z.string().describe("Time in HH:mm format"),
+  title: z.string().min(1).max(120),
+  duration: z.number().int().min(1).max(720).describe("Duration in minutes"),
+  deadline: Time.describe("Time in HH:mm format"),
   priority: z.enum(["low", "medium", "high"]).default("medium"),
-  earliestStart: z.string().describe("Time in HH:mm format").default("08:00"),
+  earliestStart: Time.describe("Time in HH:mm format").default("08:00"),
   electricityRequired: z.boolean().default(true),
 });
 
 export const PlanResponseSchema = z.object({
   tasks: z.array(TaskSchema),
   explanation: z.string().optional(),
+  source: z.enum(["gemini", "basic"]).optional(),
 });
 
 export type Task = z.infer<typeof TaskSchema>;

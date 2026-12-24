@@ -114,4 +114,64 @@ describe("BijliPilot Scheduler", () => {
     expect(result[0].startTime).toBe("08:00");
     expect(result[1].startTime).toBe("08:30");
   });
+
+  it("allows a task to end exactly at its deadline", () => {
+    const result = scheduleTasks(
+      [{ title: "Tight", duration: 60, deadline: "09:00", priority: "high", earliestStart: "08:00", electricityRequired: true }],
+      outages,
+      prefs
+    );
+    expect(result[0].status).toBe("scheduled");
+    expect(result[0].endTime).toBe("09:00");
+  });
+
+  it("fills an early gap with a lower-priority task after a high-priority task is pushed past the outage", () => {
+    const tasks: Task[] = [
+      { title: "Big", duration: 60, deadline: "20:00", priority: "high", earliestStart: "10:00", electricityRequired: true },
+      { title: "Small", duration: 30, deadline: "20:00", priority: "low", earliestStart: "08:00", electricityRequired: true },
+    ];
+    const result = scheduleTasks(tasks, outages, prefs);
+    expect(result[0].startTime).toBe("17:00");
+    expect(result[1].startTime).toBe("08:00");
+  });
+
+  it("ignores outages for tasks that do not need electricity", () => {
+    const result = scheduleTasks(
+      [{ title: "Read", duration: 60, deadline: "16:00", priority: "medium", earliestStart: "11:00", electricityRequired: false }],
+      outages,
+      prefs
+    );
+    expect(result[0].startTime).toBe("11:00");
+  });
+
+  it("ignores outages when backup power is available", () => {
+    const result = scheduleTasks(
+      [{ title: "Work", duration: 60, deadline: "16:00", priority: "medium", earliestStart: "11:00", electricityRequired: true }],
+      outages,
+      { ...prefs, hasBackup: true }
+    );
+    expect(result[0].startTime).toBe("11:00");
+  });
+
+  it("avoids several outage windows", () => {
+    const two: OutageRecord[] = [
+      ...outages,
+      { feeder: "HINGORABAD", start: "17:00", end: "18:00", date: "2026-12-25", source: "t", timestamp: "t" },
+    ];
+    const result = scheduleTasks(
+      [{ title: "Late", duration: 30, deadline: "22:00", priority: "high", earliestStart: "10:00", electricityRequired: true }],
+      two,
+      prefs
+    );
+    expect(result[0].startTime).toBe("18:00");
+  });
+
+  it("marks invalid times as impossible instead of throwing", () => {
+    const result = scheduleTasks(
+      [{ title: "Bad", duration: 30, deadline: "soon", priority: "high", earliestStart: "08:00", electricityRequired: true }],
+      outages,
+      prefs
+    );
+    expect(result[0].status).toBe("impossible");
+  });
 });

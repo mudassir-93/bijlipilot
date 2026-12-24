@@ -7,6 +7,9 @@ export interface OutageRecord {
   timestamp: string;
 }
 
+/** The single day this build has verified outage data for. */
+export const PLAN_DATE = "2026-12-25";
+
 export const OUTAGE_FIXTURES: OutageRecord[] = [
   {
     feeder: "HINGORABAD",

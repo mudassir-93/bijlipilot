@@ -1,4 +1,4 @@
-# BijliPilot ⚡️
+# BijliPilot️
 ### Practical Task Scheduling for Karachi's Power Outages
 
 **CodeStorm Karachi Hack Day 2026** | **Track:** Bijli Buddy
@@ -15,12 +15,12 @@ BijliPilot is a utility for students and households in Karachi to manage their d
 - **Hingorabad Demo Case:** Pre-loaded with the 10:00–17:00 outage window for Dec 25.
 - **Conflict Handling:** If a 30-min task is due at 2 PM but the power is out from 10 AM to 5 PM, it warns you and offers a slot before the outage starts.
 - **Simulation Mode:** Test how your schedule breaks if an outage is expanded (e.g., starting at 08:00 instead of 10:00).
-- **Zero-Friction UI:** Mobile-first dashboard designed for quick input during load-shedding intervals.
+- **Gap filling:** Lower-priority tasks use free time that higher-priority tasks leave open.
 
 ## 💻 Tech Implementation
-- **Next.js 15:** Core framework with App Router.
+- **Next.js (App Router)** with shadcn/ui components and Tailwind CSS v4.
 - **Deterministic Engine:** Scheduling logic is written in TypeScript to ensure reliability (unlike LLM-only scheduling which can hallucinate times).
-- **Gemini 1.5 Flash:** Used strictly for text-to-JSON parsing of tasks.
+- **Gemini:** Used only for text-to-JSON parsing of tasks. Model is set with `GEMINI_MODEL` (default `gemini-2.5-flash`).
 - **Validation:** Every input and model output is validated via Zod.
 
 ## 📦 Local Setup
@@ -28,8 +28,9 @@ BijliPilot is a utility for students and households in Karachi to manage their d
 git clone https://github.com/mudassir-93/bijlipilot.git
 cd bijlipilot
 npm install
-# Add GEMINI_API_KEY to .env.local
+cp .env.example .env.local   # then set GEMINI_API_KEY
 npm run dev
+npm test
 ```
 
 ## 🗺 Roadmap
