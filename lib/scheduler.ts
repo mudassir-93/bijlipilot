@@ -10,9 +10,21 @@ interface Interval {
 const PRIORITY_ORDER = { high: 0, medium: 1, low: 2 } as const;
 
 const overlaps = (a: Interval, b: Interval) => a.start < b.end && a.end > b.start;
+const fmt = (i: Interval) => `${toHHmm(i.start)}–${toHHmm(i.end)}`;
 
-function impossible(task: Task, reason: string): ScheduledTask {
-  return { ...task, startTime: "", endTime: "", status: "impossible", conflictReason: reason };
+/** Earliest start in [lower, upper - duration] where the slot overlaps no blocker. */
+function findSlot(blockers: Interval[], lower: number, upper: number, duration: number): Interval | null {
+  const candidates = [lower, ...blockers.map((b) => b.end)].filter((s) => s >= lower).sort((a, b) => a - b);
+  for (const start of candidates) {
+    const slot = { start, end: start + duration };
+    if (slot.end > upper) return null;
+    if (!blockers.some((b) => overlaps(slot, b))) return slot;
+  }
+  return null;
+}
+
+function impossible(task: Task, reason: string, suggestions: string[] = []): ScheduledTask {
+  return { ...task, startTime: "", endTime: "", status: "impossible", conflictReason: reason, suggestions };
 }
 
 /**
@@ -26,6 +38,7 @@ function impossible(task: Task, reason: string): ScheduledTask {
  * Tasks are handled by priority, then deadline. A later task may use a gap
  * that an earlier, higher-priority task left free.
  * Results are returned in that handling order.
+ * Scheduled tasks get a `note` when an outage moved them; impossible tasks get `suggestions`.
  */
 export function scheduleTasks(
   tasks: Task[],
@@ -52,36 +65,46 @@ export function scheduleTasks(
       return impossible(task, "Task or availability time is invalid.");
     }
 
-    const blockers: Interval[] = [...placed];
     const mustAvoidOutage = task.electricityRequired && !prefs.hasBackup;
-    if (mustAvoidOutage) blockers.push(...outageIntervals);
+    const withOutages = mustAvoidOutage ? [...placed, ...outageIntervals] : placed;
+    const lower = Math.max(earliest, availStart);
+    const upper = Math.min(deadline, availEnd);
 
-    const lowerBound = Math.max(earliest, availStart);
-    const upperBound = Math.min(deadline, availEnd);
-
-    // Candidate starts: the lower bound, plus the end of every blocker.
-    const candidates = [lowerBound, ...blockers.map((b) => b.end)]
-      .filter((s) => s >= lowerBound)
-      .sort((a, b) => a - b);
-
-    for (const start of candidates) {
-      const slot = { start, end: start + task.duration };
-      if (slot.end > upperBound) break;
-      if (blockers.some((b) => overlaps(slot, b))) continue;
+    const slot = findSlot(withOutages, lower, upper, task.duration);
+    if (slot) {
       placed.push(slot);
-      return {
-        ...task,
-        startTime: toHHmm(slot.start),
-        endTime: toHHmm(slot.end),
-        status: "scheduled" as const,
-      };
+      let note: string | undefined;
+      if (mustAvoidOutage) {
+        const ideal = findSlot(placed.slice(0, -1), lower, upper, task.duration);
+        const blocking = ideal && outageIntervals.find((o) => overlaps(ideal, o));
+        if (ideal && blocking && ideal.start < slot.start) {
+          note = `Moved from ${toHHmm(ideal.start)} because of the ${fmt(blocking)} outage.`;
+        }
+      }
+      return { ...task, startTime: toHHmm(slot.start), endTime: toHHmm(slot.end), status: "scheduled" as const, note };
     }
+
+    // Not placeable: find out which single change would fix it.
+    const suggestions: string[] = [];
+    if (mustAvoidOutage) {
+      const noOutage = findSlot(placed, lower, upper, task.duration);
+      if (noOutage) suggestions.push(`Works with backup power (${fmt(noOutage)}).`);
+    }
+    const later = findSlot(withOutages, lower, availEnd, task.duration);
+    if (later && later.end > deadline) {
+      suggestions.push(`Move the deadline to ${toHHmm(later.end)} or later to fit at ${fmt(later)}.`);
+    }
+    const shorter = [45, 30, 15].find(
+      (d) => d < task.duration && findSlot(withOutages, lower, upper, d) !== null
+    );
+    if (shorter) suggestions.push(`Shorten it to ${shorter} min to fit.`);
 
     return impossible(
       task,
       mustAvoidOutage
         ? "No free slot before the deadline that avoids the outage."
-        : "No free slot before the deadline inside your available hours."
+        : "No free slot before the deadline inside your available hours.",
+      suggestions
     );
   });
 }

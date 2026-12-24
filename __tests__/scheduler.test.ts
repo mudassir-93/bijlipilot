@@ -175,3 +175,37 @@ describe("BijliPilot Scheduler", () => {
     expect(result[0].status).toBe("impossible");
   });
 });
+
+describe("scheduler explanations and suggestions", () => {
+  const prefs: UserPreferences = { feeder: "H", availableStart: "08:00", availableEnd: "22:00", hasBackup: false };
+  const outages: OutageRecord[] = [
+    { feeder: "H", start: "10:00", end: "17:00", date: "2026-12-25", source: "t", timestamp: "t" },
+  ];
+  const task = (over: Partial<Task>): Task => ({
+    title: "T", duration: 60, deadline: "22:00", priority: "high", earliestStart: "10:00", electricityRequired: true, ...over,
+  });
+
+  it("explains why a task was moved past an outage", () => {
+    const [r] = scheduleTasks([task({})], outages, prefs);
+    expect(r.startTime).toBe("17:00");
+    expect(r.note).toContain("10:00–17:00");
+  });
+
+  it("adds no note when nothing moved the task", () => {
+    const [r] = scheduleTasks([task({ earliestStart: "08:00", deadline: "10:00" })], outages, prefs);
+    expect(r.note).toBeUndefined();
+  });
+
+  it("suggests backup power and a later deadline for an impossible task", () => {
+    const [r] = scheduleTasks([task({ earliestStart: "11:00", deadline: "16:00" })], outages, prefs);
+    expect(r.status).toBe("impossible");
+    expect(r.suggestions?.some((s) => s.includes("backup"))).toBe(true);
+    expect(r.suggestions?.some((s) => s.includes("18:00"))).toBe(true);
+  });
+
+  it("suggests shortening when a shorter task would fit", () => {
+    const [r] = scheduleTasks([task({ duration: 60, earliestStart: "08:00", deadline: "08:45" })], outages, prefs);
+    expect(r.status).toBe("impossible");
+    expect(r.suggestions).toContain("Shorten it to 45 min to fit.");
+  });
+});

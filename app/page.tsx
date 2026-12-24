@@ -9,6 +9,8 @@ import { buildIcs } from "@/lib/ics";
 import { PlanResponseSchema, type Task, type UserPreferences } from "@/lib/types";
 import { OutageRecord, PLAN_DATE } from "@/data/fixtures";
 import { DayBar } from "@/components/day-bar";
+import { AgentTrace, type TraceStep } from "@/components/agent-trace";
+import { powerWindows } from "@/lib/windows";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -25,6 +27,7 @@ export default function Page() {
   const [isPending, startTransition] = useTransition();
   const [allOutages, setAllOutages] = useState<OutageRecord[]>([]);
   const [prompt, setPrompt] = useState("");
+  const [rawCount, setRawCount] = useState(0);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [source, setSource] = useState<"gemini" | "basic" | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -37,7 +40,10 @@ export default function Page() {
   });
 
   useEffect(() => {
-    monitorOutages().then((r) => setAllOutages(verifyOutages(r)));
+    monitorOutages().then((r) => {
+      setRawCount(r.length);
+      setAllOutages(verifyOutages(r));
+    });
   }, []);
 
   const feeders = useMemo(() => [...new Set(allOutages.map((o) => o.feeder))], [allOutages]);
@@ -50,6 +56,25 @@ export default function Page() {
   const schedule = useMemo(() => scheduleTasks(tasks, feederOutages, prefs), [tasks, feederOutages, prefs]);
   const placed = schedule.filter((t) => t.status === "scheduled").sort((a, b) => a.startTime.localeCompare(b.startTime));
   const failed = schedule.filter((t) => t.status !== "scheduled");
+
+  const windows = useMemo(
+    () => (prefs.hasBackup ? [] : powerWindows(feederOutages, prefs.availableStart, prefs.availableEnd)),
+    [feederOutages, prefs.hasBackup, prefs.availableStart, prefs.availableEnd]
+  );
+
+  const trace: TraceStep[] = [
+    { name: "Monitor", detail: `${rawCount} outage records loaded from the fixture source` },
+    { name: "Verify", detail: `${allOutages.length} kept for ${PLAN_DATE}, ${rawCount - allOutages.length} dropped (wrong date or invalid time)` },
+    {
+      name: "Parse",
+      detail: source === null ? "waiting for tasks" : `${tasks.length} task(s) read by ${source === "gemini" ? "Gemini" : "the built-in rules parser"}`,
+    },
+    {
+      name: "Schedule",
+      detail: schedule.length === 0 ? "waiting for tasks" : `${placed.length} placed, ${failed.length} not placed, using ${feederOutages.length} outage window(s)`,
+    },
+    { name: "Act", detail: placed.length > 0 ? "calendar file with outage reminders is ready" : "nothing to export yet" },
+  ];
 
   function handlePlan() {
     setError(null);
@@ -72,7 +97,7 @@ export default function Page() {
   }
 
   function handleDownload() {
-    const ics = buildIcs(schedule, PLAN_DATE);
+    const ics = buildIcs(schedule, feederOutages, PLAN_DATE);
     if (!ics) return;
     const url = URL.createObjectURL(new Blob([ics], { type: "text/calendar" }));
     const a = document.createElement("a");
@@ -179,6 +204,13 @@ export default function Page() {
                   ? "No outage listed for this feeder."
                   : `Outage ${feederOutages.map((o) => `${o.start}–${o.end}`).join(", ")}${simulate ? " (simulated)" : ""}`}
               </CardDescription>
+              {!prefs.hasBackup && (
+                <CardDescription>
+                  {windows.length === 0
+                    ? "No power during your free hours."
+                    : `Power available ${windows.map((w) => `${w.start}–${w.end}`).join(", ")}`}
+                </CardDescription>
+              )}
             </div>
             <Button variant="outline" size="sm" onClick={handleDownload} disabled={placed.length === 0}>
               <Download /> .ics
@@ -196,9 +228,16 @@ export default function Page() {
                     <AlertTitle>{failed.length === 1 ? "1 task does not fit" : `${failed.length} tasks do not fit`}</AlertTitle>
                     <AlertDescription>
                       {failed.map((t) => (
-                        <p key={t.title}>
-                          {t.title} (by {t.deadline}): {t.conflictReason}
-                        </p>
+                        <div key={t.title} className="mt-1">
+                          <p>
+                            {t.title} (by {t.deadline}): {t.conflictReason}
+                          </p>
+                          {t.suggestions?.map((s) => (
+                            <p key={s} className="text-xs">
+                              → {s}
+                            </p>
+                          ))}
+                        </div>
                       ))}
                     </AlertDescription>
                   </Alert>
@@ -212,6 +251,7 @@ export default function Page() {
                           {t.duration} min, due {t.deadline}
                           {t.electricityRequired ? "" : ", no power needed"}
                         </p>
+                        {t.note && <p className="text-xs text-muted-foreground">{t.note}</p>}
                       </div>
                       <div className="flex items-center gap-2">
                         <Badge variant={t.priority === "high" ? "default" : "secondary"}>{t.priority}</Badge>
@@ -227,6 +267,15 @@ export default function Page() {
           </CardContent>
         </Card>
       </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>What the agent did</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <AgentTrace steps={trace} />
+        </CardContent>
+      </Card>
     </main>
   );
 }

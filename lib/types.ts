@@ -25,6 +25,10 @@ export interface ScheduledTask extends Task {
   endTime: string;   // HH:mm
   status: "scheduled" | "conflict" | "impossible";
   conflictReason?: string;
+  /** Why the task landed where it did, e.g. it was pushed past an outage. */
+  note?: string;
+  /** What could change to make an impossible task fit. */
+  suggestions?: string[];
 }
 
 export interface UserPreferences {
