@@ -1,9 +1,16 @@
-# BijliPilot ⚡️
+# BijliPilot ⚡️ - CodeStorm Karachi Hack Day 2026
 
-BijliPilot is a hackathon MVP built for CodeStorm Karachi under the **Bijli Buddy (Power at Home)** track. It helps Karachi households and students automatically plan electricity-dependent tasks around scheduled power outages.
+BijliPilot is a hackathon MVP built for **CodeStorm Karachi Hack Day 2026** under the **Bijli Buddy (Power at Home)** track. It helps Karachi households and students automatically plan electricity-dependent tasks around scheduled power outages.
+
+[![Netlify Status](https://api.netlify.com/api/v1/badges/your-id/deploy-status)](https://app.netlify.com/start/deploy?repository=https://github.com/mudassir-93/bijlipilot)
 
 ## 🚀 Mission
 Turn reported outage information into executable, personalized schedules. No more guessing when to charge your laptop or upload your assignments.
+
+## 🎯 Hackathon Details
+- **Event:** CodeStorm Karachi Hack Day 2026
+- **Track:** Bijli Buddy (Power at Home)
+- **Goal:** Solving local energy challenges through AI and automation.
 
 ## ✨ Features
 - **Natural Language Input:** Tell BijliPilot your goals in English or Roman Urdu (e.g., "Assignment upload karni hai 2pm tak, laptop charge karna hai 1 hour").
@@ -14,14 +21,18 @@ Turn reported outage information into executable, personalized schedules. No mor
 
 ## 🛠 Tech Stack
 - **Framework:** Next.js 15 (App Router), TypeScript, Tailwind CSS.
-- **AI Engine:** Google Gemini (via `@google/genai`).
+- **AI Engine:** Google Gemini (via `@google/generative-ai`).
 - **Validation:** Zod for structured data.
 - **Scheduling:** Custom interval-based algorithm with `date-fns`.
 - **Icons:** Lucide-React.
+- **Deployment:** [Netlify](https://www.netlify.com/)
 
 ## 📦 Setup
 
-1.  **Clone the repository.**
+1.  **Clone the repository:**
+    ```bash
+    git clone https://github.com/mudassir-93/bijlipilot.git
+    ```
 2.  **Install dependencies:**
     ```bash
     npm install
@@ -51,4 +62,4 @@ Turn reported outage information into executable, personalized schedules. No mor
 - **Demo Mode:** Uses a cached fixture for Dec 25, 2026, Hingorabad feeder (10:00–17:00) to ensure a stable hackathon demo.
 
 ---
-Built for **CodeStorm Karachi 2026**.
+Built for **CodeStorm Karachi 2026** by mudassir-93.
