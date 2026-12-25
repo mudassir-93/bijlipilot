@@ -13,6 +13,7 @@
   "dependencies": {
     "@base-ui/react": "^1.10.0",
     "@google/generative-ai": "^0.24.1",
+    "@netlify/blobs": "^11.1.15",
     "autoprefixer": "^10.7.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

@@ -209,3 +209,35 @@ describe("scheduler explanations and suggestions", () => {
     expect(r.suggestions).toContain("Shorten it to 45 min to fit.");
   });
 });
+
+describe("limited backup runtime", () => {
+  const base: UserPreferences = { feeder: "H", availableStart: "08:00", availableEnd: "22:00", hasBackup: true, backupMinutes: 90 };
+  const outs: OutageRecord[] = [{ feeder: "H", start: "10:00", end: "17:00", date: "2026-12-25", source: "t", timestamp: "t" }];
+  const t = (over: Partial<Task>): Task => ({
+    title: "T", duration: 60, deadline: "12:00", priority: "high", earliestStart: "10:00", electricityRequired: true, ...over,
+  });
+
+  it("lets a task run inside the outage while the backup lasts", () => {
+    const [r] = scheduleTasks([t({})], outs, base);
+    expect(r.startTime).toBe("10:00");
+    expect(r.onBackup).toBe(true);
+    expect(r.note).toContain("60 min");
+  });
+
+  it("uses up the budget across tasks", () => {
+    const res = scheduleTasks([t({ id: "a" }), t({ id: "b", title: "B", deadline: "13:00" })], outs, base);
+    expect(res[0].status).toBe("scheduled");
+    expect(res[1].status).toBe("impossible"); // only 30 min of backup left
+  });
+
+  it("treats a missing backupMinutes as unlimited", () => {
+    const res = scheduleTasks([t({ id: "a" }), t({ id: "b", title: "B", deadline: "13:00" })], outs, { ...base, backupMinutes: undefined });
+    expect(res.every((r) => r.status === "scheduled")).toBe(true);
+  });
+
+  it("says how much backup would be needed", () => {
+    const [r] = scheduleTasks([t({ duration: 120, deadline: "12:00" })], outs, { ...base, backupMinutes: 30 });
+    expect(r.status).toBe("impossible");
+    expect(r.fixes?.find((f) => f.kind === "backup")?.minutes).toBe(120);
+  });
+});

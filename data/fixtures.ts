@@ -5,6 +5,8 @@ export interface OutageRecord {
   date: string;  // YYYY-MM-DD
   source: string;
   timestamp: string;
+  /** "predicted" windows come from community reports, not from K-Electric. */
+  kind?: "announced" | "predicted";
 }
 
 /** The single day this build has verified outage data for. */

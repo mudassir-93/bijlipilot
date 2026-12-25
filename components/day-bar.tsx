@@ -4,6 +4,7 @@ import type { ScheduledTask } from "@/lib/types";
 interface Range {
   start: string;
   end: string;
+  kind?: "announced" | "predicted";
 }
 
 const DAY_START = 6 * 60;
@@ -19,8 +20,8 @@ export function DayBar({ outages, tasks }: { outages: Range[]; tasks: ScheduledT
         {outages.map((o, i) => (
           <div
             key={`o${i}`}
-            title={`Outage ${o.start}–${o.end}`}
-            className="absolute inset-y-0 bg-destructive/25"
+            title={`${o.kind === "predicted" ? "Likely outage" : "Outage"} ${o.start}–${o.end}`}
+            className={o.kind === "predicted" ? "absolute inset-y-0 bg-amber-400/40" : "absolute inset-y-0 bg-destructive/25"}
             style={{ left: `${pct(toMinutes(o.start))}%`, width: `${pct(toMinutes(o.end)) - pct(toMinutes(o.start))}%` }}
           />
         ))}
@@ -46,6 +47,7 @@ export function DayBar({ outages, tasks }: { outages: Range[]; tasks: ScheduledT
           </span>
         ))}
       </div>
+      <p className="mt-2 text-xs text-muted-foreground">Red: announced outage. Amber: likely outage from reports. Dark: your tasks.</p>
     </div>
   );
 }

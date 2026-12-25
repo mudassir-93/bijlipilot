@@ -27,6 +27,8 @@ export type PlanResponse = z.infer<typeof PlanResponseSchema>;
 
 export interface Fix {
   kind: "backup" | "deadline" | "shorten";
+  /** For kind "backup": minutes of backup runtime needed. */
+  minutes?: number;
   label: string;
   deadline?: string;
   duration?: number;
@@ -39,6 +41,8 @@ export interface ScheduledTask extends Task {
   conflictReason?: string;
   /** Why the task landed where it did, e.g. it was pushed past an outage. */
   note?: string;
+  /** True when the slot overlaps an outage and runs on backup power. */
+  onBackup?: boolean;
   /** What could change to make an impossible task fit. */
   suggestions?: string[];
   /** Same options as `suggestions`, in a form the UI can apply. */
@@ -50,4 +54,6 @@ export interface UserPreferences {
   availableStart: string; // HH:mm
   availableEnd: string;   // HH:mm
   hasBackup: boolean;
+  /** Runtime of the backup per outage, in minutes. Omit for unlimited (generator). Only used when hasBackup is true. */
+  backupMinutes?: number;
 }

@@ -1,11 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useState, useTransition } from "react";
-import { Download, Trash2 } from "lucide-react";
-import { scheduleTasks } from "@/lib/scheduler";
+import { Download, MessageCircle, Trash2 } from "lucide-react";
+import { backupBudget, scheduleTasks } from "@/lib/scheduler";
 import { monitorOutages, verifyOutages } from "@/lib/agents/data-agent";
 import { expandOutages } from "@/lib/simulation";
 import { buildIcs } from "@/lib/ics";
+import { buildBriefing } from "@/lib/briefing";
+import { buildForecast, MIN_DAYS, predictedWindows, sampleReports, slotRisk, type Forecast } from "@/lib/agents/forecast-agent";
 import { PlanResponseSchema, type Fix, type Task, type UserPreferences } from "@/lib/types";
 import { OutageRecord, PLAN_DATE } from "@/data/fixtures";
 import { DayBar } from "@/components/day-bar";
@@ -35,6 +37,11 @@ export default function Page() {
   const [error, setError] = useState<string | null>(null);
   const [simulate, setSimulate] = useState(false);
   const [autoPrep, setAutoPrep] = useState(true);
+  const [forecast, setForecast] = useState<Forecast | null>(null);
+  const [sampleForecast, setSampleForecast] = useState<Forecast | null>(null);
+  const [usePredicted, setUsePredicted] = useState(true);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [reportMsg, setReportMsg] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<UserPreferences>({
     feeder: "HINGORABAD",
     availableStart: "08:00",
@@ -49,6 +56,19 @@ export default function Page() {
     });
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`/api/reports?feeder=${encodeURIComponent(prefs.feeder)}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled && Array.isArray(d.hours)) setForecast({ hours: d.hours, days: d.days });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [prefs.feeder, refreshKey]);
+
   const feeders = useMemo(() => [...new Set(allOutages.map((o) => o.feeder))], [allOutages]);
 
   const feederOutages = useMemo(() => {
@@ -56,22 +76,36 @@ export default function Page() {
     return simulate ? expandOutages(own) : own;
   }, [allOutages, prefs.feeder, simulate]);
 
-  const planTasks = useMemo(
-    () => (autoPrep ? addPrepTasks(tasks, feederOutages, prefs) : tasks),
-    [autoPrep, tasks, feederOutages, prefs]
+  const activeForecast = useMemo<Forecast | null>(
+    () => (forecast && forecast.days >= MIN_DAYS ? forecast : sampleForecast),
+    [forecast, sampleForecast]
   );
-  const schedule = useMemo(() => scheduleTasks(planTasks, feederOutages, prefs), [planTasks, feederOutages, prefs]);
+  const usingSample = !(forecast && forecast.days >= MIN_DAYS) && sampleForecast !== null;
+  const predicted = useMemo(
+    () => (usePredicted && activeForecast ? predictedWindows(activeForecast, prefs.feeder) : []),
+    [usePredicted, activeForecast, prefs.feeder]
+  );
+  const scheduleOutages = useMemo(() => [...feederOutages, ...predicted], [feederOutages, predicted]);
+
+  const planTasks = useMemo(
+    () => (autoPrep ? addPrepTasks(tasks, scheduleOutages, prefs) : tasks),
+    [autoPrep, tasks, scheduleOutages, prefs]
+  );
+  const schedule = useMemo(() => scheduleTasks(planTasks, scheduleOutages, prefs), [planTasks, scheduleOutages, prefs]);
   const risk = useMemo(
-    () => (schedule.length > 0 && feederOutages.length > 0 && !prefs.hasBackup ? stressTest(planTasks, feederOutages, prefs, schedule) : null),
-    [planTasks, feederOutages, prefs, schedule]
+    () =>
+      schedule.length > 0 && feederOutages.length > 0 && backupBudget(prefs) !== Infinity
+        ? stressTest(planTasks, scheduleOutages, prefs, schedule)
+        : null,
+    [planTasks, scheduleOutages, prefs, schedule, feederOutages.length]
   );
   const score = planScore(schedule);
   const placed = schedule.filter((t) => t.status === "scheduled").sort((a, b) => a.startTime.localeCompare(b.startTime));
   const failed = schedule.filter((t) => t.status !== "scheduled");
 
   const windows = useMemo(
-    () => (prefs.hasBackup ? [] : powerWindows(feederOutages, prefs.availableStart, prefs.availableEnd)),
-    [feederOutages, prefs.hasBackup, prefs.availableStart, prefs.availableEnd]
+    () => (backupBudget(prefs) === Infinity ? [] : powerWindows(scheduleOutages, prefs.availableStart, prefs.availableEnd)),
+    [scheduleOutages, prefs]
   );
 
   const trace: TraceStep[] = [
@@ -84,6 +118,14 @@ export default function Page() {
     {
       name: "Schedule",
       detail: schedule.length === 0 ? "waiting for tasks" : `${placed.length} placed, ${failed.length} not placed, using ${feederOutages.length} outage window(s)`,
+    },
+    {
+      name: "Forecast",
+      detail: !usePredicted
+        ? "turned off"
+        : activeForecast === null
+          ? `not enough reports yet (need ${MIN_DAYS} days)`
+          : `${predicted.length} likely window(s) from ${activeForecast.days} day(s) of ${usingSample ? "SAMPLE" : "community"} reports`,
     },
     {
       name: "Prep",
@@ -121,8 +163,33 @@ export default function Page() {
   }
 
   function applyFix(id: string | undefined, fix: Fix) {
-    if (fix.kind === "backup") setPrefs((p) => ({ ...p, hasBackup: true }));
+    if (fix.kind === "backup") setPrefs((p) => ({ ...p, hasBackup: true, backupMinutes: (p.hasBackup ? (p.backupMinutes ?? 0) : 0) + (fix.minutes ?? 0) }));
     else updateTask(id, fix.kind === "deadline" ? { deadline: fix.deadline } : { duration: fix.duration });
+  }
+
+  async function sendReport(type: "off" | "on") {
+    setReportMsg(null);
+    try {
+      const res = await fetch("/api/reports", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ feeder: prefs.feeder, type }),
+      });
+      const data = await res.json();
+      setReportMsg(res.ok ? "Thanks, saved." : (data.error ?? "Could not save."));
+      if (res.ok) setRefreshKey((k) => k + 1);
+    } catch {
+      setReportMsg("Could not save.");
+    }
+  }
+
+  function toggleSample(on: boolean) {
+    setSampleForecast(on ? buildForecast(sampleReports(prefs.feeder, Date.now()), Date.now()) : null);
+  }
+
+  function shareWhatsApp() {
+    const text = buildBriefing({ date: PLAN_DATE, feeder: prefs.feeder, outages: feederOutages, likely: predicted, schedule });
+    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
   }
 
   function handleDownload() {
@@ -181,6 +248,24 @@ export default function Page() {
                 <Label htmlFor="backup">I have UPS / generator</Label>
                 <Switch id="backup" checked={prefs.hasBackup} onCheckedChange={(c) => setPrefs({ ...prefs, hasBackup: c })} />
               </div>
+              {prefs.hasBackup && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="bm">Backup runs for (minutes)</Label>
+                  <Input
+                    id="bm"
+                    type="number"
+                    min={0}
+                    placeholder="Leave empty for no limit"
+                    value={prefs.backupMinutes ?? ""}
+                    onChange={(e) => setPrefs({ ...prefs, backupMinutes: e.target.value === "" ? undefined : Math.max(0, Number(e.target.value)) })}
+                  />
+                  <p className="text-xs text-muted-foreground">Per outage. A UPS usually lasts 60 to 120 minutes. A generator has no limit.</p>
+                </div>
+              )}
+              <div className="flex items-center justify-between">
+                <Label htmlFor="pred">Plan around likely outages (from reports)</Label>
+                <Switch id="pred" checked={usePredicted} onCheckedChange={setUsePredicted} />
+              </div>
               <div className="flex items-center justify-between">
                 <Label htmlFor="prep">Let the agent add a charge-devices task</Label>
                 <Switch id="prep" checked={autoPrep} onCheckedChange={setAutoPrep} />
@@ -189,6 +274,35 @@ export default function Page() {
                 <Label htmlFor="sim">What if the outage starts 2 hours earlier?</Label>
                 <Switch id="sim" checked={simulate} onCheckedChange={setSimulate} />
               </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Report power</CardTitle>
+              <CardDescription>
+                Tap when it changes at your feeder. Reports build the forecast. {forecast && forecast.days > 0 ? `${forecast.days} day(s) of reports so far.` : "No reports yet."}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="flex gap-2">
+                <Button variant="outline" className="flex-1" onClick={() => sendReport("off")}>
+                  Light gayi
+                </Button>
+                <Button variant="outline" className="flex-1" onClick={() => sendReport("on")}>
+                  Light aayi
+                </Button>
+              </div>
+              {reportMsg && <p className="text-xs text-muted-foreground">{reportMsg}</p>}
+              {!(forecast && forecast.days >= MIN_DAYS) && (
+                <div className="flex items-center justify-between gap-3">
+                  <Label htmlFor="sample" className="text-xs">
+                    Use sample history to try the forecast (made-up data)
+                  </Label>
+                  <Switch id="sample" checked={sampleForecast !== null} onCheckedChange={toggleSample} />
+                </div>
+              )}
+              {usingSample && <p className="text-xs text-muted-foreground">Showing made-up sample history, not real reports.</p>}
             </CardContent>
           </Card>
 
@@ -295,15 +409,21 @@ export default function Page() {
                   {windows.length === 0
                     ? "No power during your free hours."
                     : `Power available ${windows.map((w) => `${w.start}–${w.end}`).join(", ")}`}
+                  {predicted.length > 0 && ` (includes likely outage ${predicted.map((p) => `${p.start}–${p.end}`).join(", ")})`}
                 </CardDescription>
               )}
             </div>
-            <Button variant="outline" size="sm" onClick={handleDownload} disabled={placed.length === 0}>
-              <Download /> .ics
-            </Button>
+            <div className="flex gap-2">
+              <Button variant="outline" size="sm" onClick={shareWhatsApp} disabled={placed.length === 0}>
+                <MessageCircle /> WhatsApp
+              </Button>
+              <Button variant="outline" size="sm" onClick={handleDownload} disabled={placed.length === 0}>
+                <Download /> .ics
+              </Button>
+            </div>
           </CardHeader>
           <CardContent className="space-y-6">
-            <DayBar outages={feederOutages} tasks={schedule} />
+            <DayBar outages={scheduleOutages} tasks={schedule} />
 
             {schedule.length > 0 && (
               <div className="rounded-md border p-3 text-sm">
@@ -365,6 +485,11 @@ export default function Page() {
                           {t.electricityRequired ? "" : ", no power needed"}
                         </p>
                         {t.note && <p className="text-xs text-muted-foreground">{t.note}</p>}
+                        {t.electricityRequired && activeForecast && !t.onBackup && slotRisk(activeForecast, t.startTime, t.endTime) >= 0.3 && (
+                          <p className="text-xs text-muted-foreground">
+                            About {Math.round(slotRisk(activeForecast, t.startTime, t.endTime) * 100)}% of past days had an outage at this time{usingSample ? " (sample data)" : ""}.
+                          </p>
+                        )}
                       </div>
                       <div className="flex items-center gap-2">
                         {t.auto && <Badge variant="outline">added by agent</Badge>}

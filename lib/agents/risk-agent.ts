@@ -24,10 +24,10 @@ export function stressTest(
   baseline: ScheduledTask[],
   overrun = 60
 ): RiskReport {
-  const stretched = outages.map((o) => ({
-    ...o,
-    end: toHHmm(Math.min(23 * 60 + 59, toMinutes(o.end) + overrun)),
-  }));
+  // Only announced outages are stretched. Predicted windows come from reports and stay as they are.
+  const stretched = outages.map((o) =>
+    o.kind === "predicted" ? o : { ...o, end: toHHmm(Math.min(23 * 60 + 59, toMinutes(o.end) + overrun)) }
+  );
   const stressed = scheduleTasks(tasks, stretched, prefs);
 
   const items: RiskItem[] = [];

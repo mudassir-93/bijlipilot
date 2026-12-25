@@ -11,7 +11,8 @@ const CHARGE = /\b(charge|charging)\b/i;
  * the user already plans to charge, or there is no room before the outage.
  */
 export function addPrepTasks(tasks: Task[], outages: OutageRecord[], prefs: UserPreferences): Task[] {
-  if (prefs.hasBackup || outages.length === 0) return tasks;
+  const unlimitedBackup = prefs.hasBackup && prefs.backupMinutes === undefined;
+  if (unlimitedBackup || outages.length === 0) return tasks;
   if (!tasks.some((t) => t.electricityRequired)) return tasks;
   if (tasks.some((t) => CHARGE.test(t.title))) return tasks;
 
