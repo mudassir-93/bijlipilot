@@ -13,9 +13,9 @@ const lastBySource = new Map<string, number>();
 export async function GET(req: NextRequest) {
   const feeder = req.nextUrl.searchParams.get("feeder") ?? "";
   if (!FEEDERS.has(feeder)) return NextResponse.json({ error: "Unknown feeder." }, { status: 400 });
-  const reports = await readReports(feeder);
+  const { reports, storage } = await readReports(feeder);
   const forecast = buildForecast(reports, Date.now());
-  return NextResponse.json({ ...forecast, reports: reports.length, enough: forecast.days >= MIN_DAYS });
+  return NextResponse.json({ ...forecast, reports: reports.length, enough: forecast.days >= MIN_DAYS, storage });
 }
 
 export async function POST(req: NextRequest) {
@@ -33,11 +33,11 @@ export async function POST(req: NextRequest) {
   lastBySource.set(source, now);
 
   // Ignore a repeat of the latest state, so double taps do not distort the history.
-  const existing = await readReports(body.data.feeder);
+  const { reports: existing } = await readReports(body.data.feeder);
   if (existing.at(-1)?.type === body.data.type) {
     return NextResponse.json({ ok: true, duplicate: true });
   }
 
-  await appendReport({ feeder: body.data.feeder, type: body.data.type, ts: now });
-  return NextResponse.json({ ok: true });
+  const storage = await appendReport({ feeder: body.data.feeder, type: body.data.type, ts: now });
+  return NextResponse.json({ ok: true, storage });
 }
