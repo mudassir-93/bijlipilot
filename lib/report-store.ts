@@ -5,7 +5,11 @@ const MAX_PER_FEEDER = 1000;
 const BLOB_TIMEOUT_MS = 4000;
 const memory = new Map<string, Report[]>();
 
-/** Rejects if `p` does not settle within BLOB_TIMEOUT_MS, so a stuck store call cannot hang the request. */
+/**
+ * Rejects if `p` does not settle within BLOB_TIMEOUT_MS, so a stuck store call cannot hang the request.
+ * On Netlify, some Blobs reads hang until the function times out. It happens intermittently
+ * (the same key can work, then hang on the next request). Cause not yet found.
+ */
 function withTimeout<T>(p: Promise<T>, label: string): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`Blobs ${label} timed out after ${BLOB_TIMEOUT_MS} ms`)), BLOB_TIMEOUT_MS);
