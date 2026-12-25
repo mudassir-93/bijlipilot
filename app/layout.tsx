@@ -1,9 +1,13 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import { Geist } from "next/font/google";
+import { cn } from "@/lib/utils";
+
+const geist = Geist({subsets:['latin'],variable:'--font-sans'});
 
 export const metadata: Metadata = {
-  title: "BijliPilot | Karachi Power-Aware Scheduler",
-  description: "Plan your day around Karachi power outages automatically.",
+  title: "BijliPilot",
+  description: "Plan your day around announced K-Electric outages in Karachi.",
 };
 
 export default function RootLayout({
@@ -12,8 +16,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="h-full">
-      <body className="antialiased bg-slate-950 text-slate-100 min-h-screen font-sans">
+    <html lang="en" className={cn("h-full", "font-sans", geist.variable)}>
+      <body className="min-h-screen antialiased">
         {children}
       </body>
     </html>

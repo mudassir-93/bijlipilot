@@ -6,11 +6,16 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "jest",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@base-ui/react": "^1.10.0",
     "@google/generative-ai": "^0.24.1",
+    "@netlify/blobs": "^11.1.15",
     "autoprefixer": "^10.7.1",
+    "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "date-fns": "^4.4.0",
     "ics": "^3.14.0",
@@ -19,7 +24,9 @@
     "postcss": "^8.5.35",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "shadcn": "^4.24.1",
     "tailwind-merge": "^3.7.3",
+    "tw-animate-css": "^1.5.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

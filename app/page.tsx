@@ -1,347 +1,520 @@
 "use client";
 
-import { useState, useEffect, useTransition } from "react";
-import { parseTasksWithGemini } from "@/lib/agents/plan-agent";
-import { scheduleTasks } from "@/lib/scheduler";
+import { useEffect, useMemo, useState, useTransition } from "react";
+import { Download, MessageCircle, Trash2 } from "lucide-react";
+import { backupBudget, scheduleTasks } from "@/lib/scheduler";
 import { monitorOutages, verifyOutages } from "@/lib/agents/data-agent";
-import { Task, ScheduledTask, UserPreferences } from "@/lib/types";
-import { OutageRecord } from "@/data/fixtures";
-import { 
-  Zap, 
-  Calendar, 
-  AlertTriangle, 
-  CheckCircle2, 
-  Clock, 
-  Download, 
-  Settings,
-  ChevronRight,
-  Info
-} from "lucide-react";
-import { clsx, type ClassValue } from "clsx";
-import { twMerge } from "tailwind-merge";
+import { expandOutages } from "@/lib/simulation";
+import { buildIcs } from "@/lib/ics";
+import { buildBriefing } from "@/lib/briefing";
+import { buildForecast, MIN_DAYS, predictedWindows, sampleReports, slotRisk, type Forecast } from "@/lib/agents/forecast-agent";
+import { PlanResponseSchema, type Fix, type Task, type UserPreferences } from "@/lib/types";
+import { OutageRecord, PLAN_DATE } from "@/data/fixtures";
+import { DayBar } from "@/components/day-bar";
+import { AgentTrace, type TraceStep } from "@/components/agent-trace";
+import { powerWindows } from "@/lib/windows";
+import { addPrepTasks } from "@/lib/agents/prep-agent";
+import { planScore, stressTest } from "@/lib/agents/risk-agent";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 
-function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
-}
+const EXAMPLE = "assignment upload karna hai 2 baje se pehle, 30 min. laptop charge karna hai 1 ghanta";
 
-// Client-side wrapper for Gemini call (simulating server action)
-async function planTasksAction(prompt: string) {
-  // In a real app, this would be a server action 'use server'
-  // For this environment, we'll assume the API key is handled server-side
-  const response = await fetch("/api/plan", {
-    method: "POST",
-    body: JSON.stringify({ prompt }),
-  });
-  if (!response.ok) throw new Error("Planning failed");
-  return response.json();
-}
-
-export default function Dashboard() {
+export default function Page() {
   const [isPending, startTransition] = useTransition();
+  const [allOutages, setAllOutages] = useState<OutageRecord[]>([]);
   const [prompt, setPrompt] = useState("");
-  const [outages, setOutages] = useState<OutageRecord[]>([]);
-  const [scheduledTasks, setScheduledTasks] = useState<ScheduledTask[]>([]);
-  const [isSimulation, setIsSimulation] = useState(false);
+  const [rawCount, setRawCount] = useState(0);
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [source, setSource] = useState<"gemini" | "basic" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [simulate, setSimulate] = useState(false);
+  const [autoPrep, setAutoPrep] = useState(true);
+  const [forecast, setForecast] = useState<Forecast | null>(null);
+  const [sampleForecast, setSampleForecast] = useState<Forecast | null>(null);
+  const [usePredicted, setUsePredicted] = useState(true);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [reportMsg, setReportMsg] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<UserPreferences>({
     feeder: "HINGORABAD",
     availableStart: "08:00",
     availableEnd: "22:00",
     hasBackup: false,
   });
-  const [status, setStatus] = useState<string>("Ready");
 
-  // Load initial data
   useEffect(() => {
-    async function init() {
-      const allOutages = await monitorOutages();
-      const verified = verifyOutages(allOutages);
-      setOutages(verified);
-    }
-    init();
+    monitorOutages().then((r) => {
+      setRawCount(r.length);
+      setAllOutages(verifyOutages(r));
+    });
   }, []);
 
-  // Re-schedule when dependencies change
   useEffect(() => {
-    const activeOutages = isSimulation 
-      ? outages.map(o => o.feeder === prefs.feeder ? { ...o, start: "08:00" } : o)
-      : outages;
-    
-    const filteredOutages = activeOutages.filter(o => o.feeder === prefs.feeder);
-    
-    if (scheduledTasks.length > 0) {
-      const tasks = scheduledTasks.map(({ startTime, endTime, status, conflictReason, ...rest }) => rest);
-      const newSchedule = scheduleTasks(tasks, filteredOutages, prefs);
-      setScheduledTasks(newSchedule);
-    }
-  }, [isSimulation, prefs, outages]);
+    let cancelled = false;
+    fetch(`/api/reports?feeder=${encodeURIComponent(prefs.feeder)}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled && Array.isArray(d.hours)) setForecast({ hours: d.hours, days: d.days });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [prefs.feeder, refreshKey]);
 
-  const handlePlan = () => {
+  const feeders = useMemo(() => [...new Set(allOutages.map((o) => o.feeder))], [allOutages]);
+
+  const feederOutages = useMemo(() => {
+    const own = allOutages.filter((o) => o.feeder === prefs.feeder);
+    return simulate ? expandOutages(own) : own;
+  }, [allOutages, prefs.feeder, simulate]);
+
+  const activeForecast = useMemo<Forecast | null>(
+    () => (forecast && forecast.days >= MIN_DAYS ? forecast : sampleForecast),
+    [forecast, sampleForecast]
+  );
+  const usingSample = !(forecast && forecast.days >= MIN_DAYS) && sampleForecast !== null;
+  const predicted = useMemo(
+    () => (usePredicted && activeForecast ? predictedWindows(activeForecast, prefs.feeder) : []),
+    [usePredicted, activeForecast, prefs.feeder]
+  );
+  const scheduleOutages = useMemo(() => [...feederOutages, ...predicted], [feederOutages, predicted]);
+
+  const planTasks = useMemo(
+    () => (autoPrep ? addPrepTasks(tasks, scheduleOutages, prefs) : tasks),
+    [autoPrep, tasks, scheduleOutages, prefs]
+  );
+  const schedule = useMemo(() => scheduleTasks(planTasks, scheduleOutages, prefs), [planTasks, scheduleOutages, prefs]);
+  const risk = useMemo(
+    () =>
+      schedule.length > 0 && feederOutages.length > 0 && backupBudget(prefs) !== Infinity
+        ? stressTest(planTasks, scheduleOutages, prefs, schedule)
+        : null,
+    [planTasks, scheduleOutages, prefs, schedule, feederOutages.length]
+  );
+  const score = planScore(schedule);
+  const placed = schedule.filter((t) => t.status === "scheduled").sort((a, b) => a.startTime.localeCompare(b.startTime));
+  const failed = schedule.filter((t) => t.status !== "scheduled");
+
+  const windows = useMemo(
+    () => (backupBudget(prefs) === Infinity ? [] : powerWindows(scheduleOutages, prefs.availableStart, prefs.availableEnd)),
+    [scheduleOutages, prefs]
+  );
+
+  const trace: TraceStep[] = [
+    { name: "Monitor", detail: `${rawCount} outage records loaded from the fixture source` },
+    { name: "Verify", detail: `${allOutages.length} kept for ${PLAN_DATE}, ${rawCount - allOutages.length} dropped (wrong date or invalid time)` },
+    {
+      name: "Parse",
+      detail: source === null ? "waiting for tasks" : `${tasks.length} task(s) read by ${source === "gemini" ? "Gemini" : "the built-in rules parser"}`,
+    },
+    {
+      name: "Schedule",
+      detail: schedule.length === 0 ? "waiting for tasks" : `${placed.length} placed, ${failed.length} not placed, using ${feederOutages.length} outage window(s)`,
+    },
+    {
+      name: "Forecast",
+      detail: !usePredicted
+        ? "turned off"
+        : activeForecast === null
+          ? `not enough reports yet (need ${MIN_DAYS} days)`
+          : `${predicted.length} likely window(s) from ${activeForecast.days} day(s) of ${usingSample ? "SAMPLE" : "community"} reports`,
+    },
+    {
+      name: "Prep",
+      detail: !autoPrep ? "turned off" : planTasks.some((t) => t.auto) ? "added a charge-devices task before the outage" : "no prep task needed",
+    },
+    {
+      name: "Stress test",
+      detail: risk === null ? "skipped (no outage or backup power)" : risk.survives ? "plan holds if the outage runs 1 hour late" : `${risk.items.length} task(s) at risk if the outage runs 1 hour late`,
+    },
+    { name: "Act", detail: placed.length > 0 ? "calendar file with outage reminders is ready" : "nothing to export yet" },
+  ];
+
+  function handlePlan() {
+    setError(null);
     startTransition(async () => {
-      setStatus("Parsing goals with Gemini...");
       try {
-        // We'll use a local function that calls our agent
-        // In a real build, we'd need a route handler for /api/plan
-        const result = await planTasksAction(prompt);
-        setStatus("Calculating constraints...");
-        
-        const filteredOutages = outages.filter(o => o.feeder === prefs.feeder);
-        const schedule = scheduleTasks(result.tasks, filteredOutages, prefs);
-        
-        setScheduledTasks(schedule);
-        setStatus("Schedule generated.");
+        const res = await fetch("/api/plan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error ?? "Request failed.");
+        const parsed = PlanResponseSchema.parse(data);
+        setTasks(parsed.tasks.map((t, i) => ({ ...t, id: `t${i}` })));
+        setSource(parsed.source ?? null);
       } catch (e) {
-        setStatus("Error planning tasks. Check API key.");
-        console.error(e);
+        setError(e instanceof Error ? e.message : "Something went wrong.");
       }
     });
-  };
+  }
 
-  const handleDownloadICS = () => {
-    // Basic ICS generation logic
-    const events = scheduledTasks
-      .filter(t => t.status === "scheduled")
-      .map(t => {
-        return `BEGIN:VEVENT
-SUMMARY:${t.title}
-DTSTART:20261225T${t.startTime.replace(":", "")}00
-DTEND:20261225T${t.endTime.replace(":", "")}00
-END:VEVENT`;
-      }).join("\n");
+  function updateTask(id: string | undefined, patch: Partial<Task>) {
+    setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch, assumptions: [] } : t)));
+  }
 
-    const icsContent = `BEGIN:VCALENDAR
-VERSION:2.0
-${events}
-END:VCALENDAR`;
+  function applyFix(id: string | undefined, fix: Fix) {
+    if (fix.kind === "backup") setPrefs((p) => ({ ...p, hasBackup: true, backupMinutes: (p.hasBackup ? (p.backupMinutes ?? 0) : 0) + (fix.minutes ?? 0) }));
+    else updateTask(id, fix.kind === "deadline" ? { deadline: fix.deadline } : { duration: fix.duration });
+  }
 
-    const blob = new Blob([icsContent], { type: "text/calendar" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "bijlipilot-schedule.ics";
-    link.click();
-  };
+  async function sendReport(type: "off" | "on") {
+    setReportMsg(null);
+    try {
+      const res = await fetch("/api/reports", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ feeder: prefs.feeder, type }),
+      });
+      const data = await res.json();
+      setReportMsg(res.ok ? "Thanks, saved." : (data.error ?? "Could not save."));
+      if (res.ok) setRefreshKey((k) => k + 1);
+    } catch {
+      setReportMsg("Could not save.");
+    }
+  }
+
+  function toggleSample(on: boolean) {
+    setSampleForecast(on ? buildForecast(sampleReports(prefs.feeder, Date.now()), Date.now()) : null);
+  }
+
+  function shareWhatsApp() {
+    const text = buildBriefing({ date: PLAN_DATE, feeder: prefs.feeder, outages: feederOutages, likely: predicted, schedule });
+    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+  }
+
+  function handleDownload() {
+    const ics = buildIcs(schedule, feederOutages, PLAN_DATE);
+    if (!ics) return;
+    const url = URL.createObjectURL(new Blob([ics], { type: "text/calendar" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `bijlipilot-${PLAN_DATE}.ics`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
 
   return (
-    <main className="max-w-4xl mx-auto p-4 md:p-8 space-y-8">
-      {/* Header */}
-      <header className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-6">
-        <div>
-          <h1 className="text-3xl font-bold flex items-center gap-2 text-yellow-400">
-            <Zap className="fill-current" /> BijliPilot
-          </h1>
-          <p className="text-slate-400 text-sm mt-1">
-            Feeder: <span className="text-slate-200 font-mono">{prefs.feeder}</span> • 
-            Status: <span className="text-green-400">Live (Fixture)</span>
-          </p>
-        </div>
-        <div className="flex items-center gap-3 bg-slate-900 p-2 rounded-lg border border-slate-800">
-          <div className="flex flex-col items-end px-2">
-            <span className="text-[10px] uppercase text-slate-500 font-bold tracking-wider">Source Freshness</span>
-            <span className="text-xs text-slate-300">Dec 24, 20:56</span>
-          </div>
-          <div className={cn(
-            "px-3 py-1 rounded text-xs font-bold uppercase tracking-tight",
-            isSimulation ? "bg-red-500/20 text-red-400 border border-red-500/30" : "bg-blue-500/20 text-blue-400 border border-blue-500/30"
-          )}>
-            {isSimulation ? "Simulation" : "Published"}
-          </div>
-        </div>
+    <main className="mx-auto max-w-5xl space-y-6 p-4 md:p-8">
+      <header>
+        <h1 className="text-2xl font-semibold tracking-tight">BijliPilot</h1>
+        <p className="text-sm text-muted-foreground">
+          Plan tasks around announced K-Electric outages for {PLAN_DATE}. Outage data is from a news report and may change.
+        </p>
       </header>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-        {/* Left Column: Setup & Input */}
-        <div className="md:col-span-1 space-y-6">
-          <section className="bg-slate-900 rounded-xl border border-slate-800 p-5 space-y-4">
-            <h2 className="text-sm font-bold uppercase text-slate-500 flex items-center gap-2">
-              <Settings size={16} /> Household Setup
-            </h2>
-            <div className="space-y-3">
-              <div>
-                <label className="text-xs text-slate-400 block mb-1">Select Feeder</label>
-                <select 
-                  className="w-full bg-slate-950 border border-slate-800 rounded-md p-2 text-sm focus:ring-1 focus:ring-yellow-500 outline-none"
-                  value={prefs.feeder}
-                  onChange={(e) => setPrefs({...prefs, feeder: e.target.value})}
-                >
-                  <option>HINGORABAD</option>
-                  <option>AMEERWOOD RMU</option>
-                  <option>GULSHAN E ASKARI</option>
-                </select>
+      <div className="grid gap-6 md:grid-cols-[340px_1fr]">
+        <div className="space-y-6">
+          <Card>
+            <CardHeader>
+              <CardTitle>Your day</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="space-y-1.5">
+                <Label htmlFor="feeder">Feeder</Label>
+                <Select value={prefs.feeder} onValueChange={(v) => v && setPrefs({ ...prefs, feeder: v })}>
+                  <SelectTrigger id="feeder" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {feeders.map((f) => (
+                      <SelectItem key={f} value={f}>
+                        {f}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="text-xs text-slate-400 block mb-1">Start Time</label>
-                  <input type="time" className="w-full bg-slate-950 border border-slate-800 rounded-md p-2 text-sm" value={prefs.availableStart} onChange={(e) => setPrefs({...prefs, availableStart: e.target.value})} />
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <Label htmlFor="from">Free from</Label>
+                  <Input id="from" type="time" value={prefs.availableStart} onChange={(e) => setPrefs({ ...prefs, availableStart: e.target.value })} />
                 </div>
-                <div>
-                  <label className="text-xs text-slate-400 block mb-1">End Time</label>
-                  <input type="time" className="w-full bg-slate-950 border border-slate-800 rounded-md p-2 text-sm" value={prefs.availableEnd} onChange={(e) => setPrefs({...prefs, availableEnd: e.target.value})} />
+                <div className="space-y-1.5">
+                  <Label htmlFor="to">Free until</Label>
+                  <Input id="to" type="time" value={prefs.availableEnd} onChange={(e) => setPrefs({ ...prefs, availableEnd: e.target.value })} />
                 </div>
               </div>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" className="sr-only peer" checked={prefs.hasBackup} onChange={() => setPrefs({...prefs, hasBackup: !prefs.hasBackup})} />
-                <div className="w-9 h-5 bg-slate-800 rounded-full peer peer-checked:bg-yellow-500 relative transition-colors">
-                  <div className="absolute top-1 left-1 w-3 h-3 bg-white rounded-full transition-transform peer-checked:translate-x-4"></div>
+              <div className="flex items-center justify-between">
+                <Label htmlFor="backup">I have UPS / generator</Label>
+                <Switch id="backup" checked={prefs.hasBackup} onCheckedChange={(c) => setPrefs({ ...prefs, hasBackup: c })} />
+              </div>
+              {prefs.hasBackup && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="bm">Backup runs for (minutes)</Label>
+                  <Input
+                    id="bm"
+                    type="number"
+                    min={0}
+                    placeholder="Leave empty for no limit"
+                    value={prefs.backupMinutes ?? ""}
+                    onChange={(e) => setPrefs({ ...prefs, backupMinutes: e.target.value === "" ? undefined : Math.max(0, Number(e.target.value)) })}
+                  />
+                  <p className="text-xs text-muted-foreground">Per outage. A UPS usually lasts 60 to 120 minutes. A generator has no limit.</p>
                 </div>
-                <span className="text-xs text-slate-300">Backup Power Available</span>
-              </label>
-            </div>
-          </section>
-
-          <section className="bg-slate-900 rounded-xl border border-slate-800 p-5 space-y-4">
-            <h2 className="text-sm font-bold uppercase text-slate-500 flex items-center gap-2">
-              <Calendar size={16} /> Daily Goals
-            </h2>
-            <textarea 
-              className="w-full bg-slate-950 border border-slate-800 rounded-md p-3 text-sm focus:ring-1 focus:ring-yellow-500 outline-none min-h-[120px] resize-none"
-              placeholder="Example: upload assignment 30 min before 2pm, charge laptop for an hour..."
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-            />
-            <button 
-              onClick={handlePlan}
-              disabled={isPending || !prompt}
-              className="w-full bg-yellow-500 hover:bg-yellow-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-bold py-3 rounded-lg transition-all flex items-center justify-center gap-2"
-            >
-              {isPending ? "Analyzing..." : "Generate Plan"} <ChevronRight size={18} />
-            </button>
-            <div className="flex flex-wrap gap-2">
-              <button 
-                onClick={() => setPrompt("upload assignment 30 min before 14:00, charge laptop 60 min")}
-                className="text-[10px] bg-slate-800 hover:bg-slate-700 px-2 py-1 rounded text-slate-400 transition-colors"
-              >
-                Demo Case
-              </button>
-            </div>
-          </section>
-
-          <div className="flex items-center justify-between p-3 bg-red-950/20 border border-red-500/20 rounded-lg">
-            <span className="text-xs text-red-400 font-medium">Simulate Expanded Outage</span>
-            <button 
-              onClick={() => setIsSimulation(!isSimulation)}
-              className={cn(
-                "px-3 py-1 rounded text-[10px] font-bold uppercase tracking-wider transition-colors",
-                isSimulation ? "bg-red-500 text-white" : "bg-slate-800 text-slate-400"
               )}
-            >
-              {isSimulation ? "ON" : "OFF"}
-            </button>
-          </div>
-        </div>
+              <div className="flex items-center justify-between">
+                <Label htmlFor="pred">Plan around likely outages (from reports)</Label>
+                <Switch id="pred" checked={usePredicted} onCheckedChange={setUsePredicted} />
+              </div>
+              <div className="flex items-center justify-between">
+                <Label htmlFor="prep">Let the agent add a charge-devices task</Label>
+                <Switch id="prep" checked={autoPrep} onCheckedChange={setAutoPrep} />
+              </div>
+              <div className="flex items-center justify-between">
+                <Label htmlFor="sim">What if the outage starts 2 hours earlier?</Label>
+                <Switch id="sim" checked={simulate} onCheckedChange={setSimulate} />
+              </div>
+            </CardContent>
+          </Card>
 
-        {/* Right Column: Timeline & Results */}
-        <div className="md:col-span-2 space-y-6">
-          {/* Agent execution status */}
-          <div className="bg-slate-900/50 border border-slate-800 rounded-lg px-4 py-2 flex items-center gap-4">
-            <div className="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></div>
-            <span className="text-xs text-slate-400 font-mono italic">{status}</span>
-          </div>
-
-          <section className="bg-slate-900 rounded-xl border border-slate-800 overflow-hidden">
-            <div className="p-5 border-b border-slate-800 flex items-center justify-between">
-              <h2 className="text-sm font-bold uppercase text-slate-500">Timeline: Dec 25, 2026</h2>
-              {scheduledTasks.some(t => t.status === "scheduled") && (
-                <button 
-                  onClick={handleDownloadICS}
-                  className="text-xs flex items-center gap-2 text-yellow-500 hover:text-yellow-400 font-bold"
-                >
-                  <Download size={14} /> Export .ics
-                </button>
+          <Card>
+            <CardHeader>
+              <CardTitle>Report power</CardTitle>
+              <CardDescription>
+                Tap when it changes at your feeder. Reports build the forecast. {forecast && forecast.days > 0 ? `${forecast.days} day(s) of reports so far.` : "No reports yet."}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="flex gap-2">
+                <Button variant="outline" className="flex-1" onClick={() => sendReport("off")}>
+                  Light gayi
+                </Button>
+                <Button variant="outline" className="flex-1" onClick={() => sendReport("on")}>
+                  Light aayi
+                </Button>
+              </div>
+              {reportMsg && <p className="text-xs text-muted-foreground">{reportMsg}</p>}
+              {!(forecast && forecast.days >= MIN_DAYS) && (
+                <div className="flex items-center justify-between gap-3">
+                  <Label htmlFor="sample" className="text-xs">
+                    Use sample history to try the forecast (made-up data)
+                  </Label>
+                  <Switch id="sample" checked={sampleForecast !== null} onCheckedChange={toggleSample} />
+                </div>
               )}
-            </div>
+              {usingSample && <p className="text-xs text-muted-foreground">Showing made-up sample history, not real reports.</p>}
+            </CardContent>
+          </Card>
 
-            <div className="p-5 space-y-6">
-              {/* Outage Blocks */}
-              <div className="space-y-3">
-                <h3 className="text-[10px] uppercase text-slate-500 font-bold flex items-center gap-2">
-                   Scheduled Outages
-                </h3>
-                <div className="space-y-2">
-                  {outages.filter(o => o.feeder === prefs.feeder).map((o, i) => (
-                    <div key={i} className="flex items-center gap-4 bg-red-500/5 border border-red-500/10 p-3 rounded-lg">
-                      <div className="text-red-500"><Clock size={16} /></div>
-                      <div className="flex-1">
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm font-bold text-red-400">
-                            {isSimulation ? "08:00" : o.start} – {o.end}
-                          </span>
-                          <span className="text-[10px] text-red-500/60 uppercase">Maintenance</span>
-                        </div>
-                        <p className="text-[10px] text-slate-500 mt-0.5">Reported via Times of Karachi</p>
+          <Card>
+            <CardHeader>
+              <CardTitle>Tasks</CardTitle>
+              <CardDescription>English or Roman Urdu.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <Textarea
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                maxLength={1000}
+                rows={5}
+                placeholder={EXAMPLE}
+                aria-label="Tasks for the day"
+              />
+              <div className="flex gap-2">
+                <Button onClick={handlePlan} disabled={isPending || !prompt.trim()} className="flex-1">
+                  {isPending ? "Planning…" : "Make plan"}
+                </Button>
+                <Button variant="outline" onClick={() => setPrompt(EXAMPLE)}>
+                  Example
+                </Button>
+              </div>
+              {source === "basic" && tasks.length > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  Read with the simple built-in parser. Check durations and deadlines.
+                </p>
+              )}
+              {error && (
+                <Alert variant="destructive">
+                  <AlertDescription>{error}</AlertDescription>
+                </Alert>
+              )}
+            </CardContent>
+          </Card>
+
+          {tasks.length > 0 && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Check what I understood</CardTitle>
+                <CardDescription>Change anything that is wrong. The plan updates at once.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {tasks.map((t) => (
+                  <div key={t.id} className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-medium">{t.title}</p>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`Remove ${t.title}`}
+                        onClick={() => setTasks((prev) => prev.filter((x) => x.id !== t.id))}
+                      >
+                        <Trash2 />
+                      </Button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-xs" htmlFor={`d-${t.id}`}>Minutes</Label>
+                        <Input
+                          id={`d-${t.id}`}
+                          type="number"
+                          min={1}
+                          max={720}
+                          value={t.duration}
+                          onChange={(e) => updateTask(t.id, { duration: Math.max(1, Math.min(720, Number(e.target.value) || 1)) })}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs" htmlFor={`l-${t.id}`}>Finish by</Label>
+                        <Input
+                          id={`l-${t.id}`}
+                          type="time"
+                          value={t.deadline}
+                          onChange={(e) => e.target.value && updateTask(t.id, { deadline: e.target.value })}
+                        />
                       </div>
                     </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Planned Tasks */}
-              <div className="space-y-3">
-                <h3 className="text-[10px] uppercase text-slate-500 font-bold flex items-center gap-2">
-                   Plan Execution
-                </h3>
-                {scheduledTasks.length === 0 ? (
-                  <div className="text-center py-12 border-2 border-dashed border-slate-800 rounded-xl">
-                    <Calendar className="mx-auto text-slate-700 mb-2" size={32} />
-                    <p className="text-sm text-slate-600 italic">No tasks planned yet.</p>
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    {scheduledTasks.map((task, i) => (
-                      <div key={i} className={cn(
-                        "p-4 rounded-xl border transition-all",
-                        task.status === "scheduled" ? "bg-slate-950 border-slate-800" : "bg-orange-500/5 border-orange-500/20"
-                      )}>
-                        <div className="flex items-start justify-between gap-4">
-                          <div className="flex-1">
-                            <div className="flex items-center gap-2">
-                              {task.status === "scheduled" ? (
-                                <CheckCircle2 size={16} className="text-green-500" />
-                              ) : (
-                                <AlertTriangle size={16} className="text-orange-500" />
-                              )}
-                              <h4 className={cn(
-                                "text-sm font-bold",
-                                task.status === "impossible" && "text-orange-400"
-                              )}>{task.title}</h4>
-                            </div>
-                            <div className="flex items-center gap-3 mt-2 text-[10px] font-mono text-slate-500">
-                              <span className="flex items-center gap-1"><Clock size={10} /> {task.duration}m</span>
-                              {task.status === "scheduled" && (
-                                <span className="bg-green-500/10 text-green-500 px-1.5 py-0.5 rounded border border-green-500/20">
-                                  {task.startTime} – {task.endTime}
-                                </span>
-                              )}
-                              <span className="uppercase">Deadline: {task.deadline}</span>
-                            </div>
-                            {task.conflictReason && (
-                              <p className="mt-2 text-xs text-orange-500/80 italic leading-snug">
-                                {task.conflictReason}
-                              </p>
-                            )}
-                          </div>
-                          <div className={cn(
-                            "text-[10px] font-bold uppercase px-2 py-0.5 rounded",
-                            task.priority === "high" ? "bg-red-500/20 text-red-400" : "bg-slate-800 text-slate-400"
-                          )}>
-                            {task.priority}
-                          </div>
-                        </div>
-                      </div>
+                    {t.assumptions?.map((a) => (
+                      <p key={a} className="text-xs text-muted-foreground">
+                        Assumed: {a}
+                      </p>
                     ))}
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          )}
+        </div>
+
+        <Card>
+          <CardHeader className="flex-row items-start justify-between gap-4">
+            <div>
+              <CardTitle>Plan for {PLAN_DATE}</CardTitle>
+              <CardDescription>
+                {feederOutages.length === 0
+                  ? "No outage listed for this feeder."
+                  : `Outage ${feederOutages.map((o) => `${o.start}–${o.end}`).join(", ")}${simulate ? " (simulated)" : ""}`}
+              </CardDescription>
+              {!prefs.hasBackup && (
+                <CardDescription>
+                  {windows.length === 0
+                    ? "No power during your free hours."
+                    : `Power available ${windows.map((w) => `${w.start}–${w.end}`).join(", ")}`}
+                  {predicted.length > 0 && ` (includes likely outage ${predicted.map((p) => `${p.start}–${p.end}`).join(", ")})`}
+                </CardDescription>
+              )}
+            </div>
+            <div className="flex gap-2">
+              <Button variant="outline" size="sm" onClick={shareWhatsApp} disabled={placed.length === 0}>
+                <MessageCircle /> WhatsApp
+              </Button>
+              <Button variant="outline" size="sm" onClick={handleDownload} disabled={placed.length === 0}>
+                <Download /> .ics
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-6">
+            <DayBar outages={scheduleOutages} tasks={schedule} />
+
+            {schedule.length > 0 && (
+              <div className="rounded-md border p-3 text-sm">
+                <p>
+                  <span className="font-medium">{score}% of your task priority fits.</span>{" "}
+                  <span className="text-muted-foreground">High counts 3, medium 2, low 1.</span>
+                </p>
+                {risk && (
+                  <div className="mt-2">
+                    <p className="font-medium">If the outage ends 1 hour late</p>
+                    {risk.survives ? (
+                      <p className="text-muted-foreground">Nothing changes. This plan has slack.</p>
+                    ) : (
+                      <ul className="mt-1 space-y-0.5 text-muted-foreground">
+                        {risk.items.map((r) => (
+                          <li key={r.title}>
+                            {r.title}: {r.was} → {r.now ?? "no longer fits"}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
                 )}
               </div>
-            </div>
+            )}
 
-            <div className="bg-slate-950 p-4 border-t border-slate-800">
-              <div className="flex items-center gap-2 text-[10px] text-slate-600">
-                <Info size={12} />
-                <span>Deterministic scheduling engine verified against Dec 25 records. Outages are reported maintenance, not guaranteed availability.</span>
-              </div>
-            </div>
-          </section>
-        </div>
+            {schedule.length === 0 ? (
+              <p className="py-8 text-center text-sm text-muted-foreground">Add tasks on the left to see a plan.</p>
+            ) : (
+              <>
+                {failed.length > 0 && (
+                  <Alert variant="destructive">
+                    <AlertTitle>{failed.length === 1 ? "1 task does not fit" : `${failed.length} tasks do not fit`}</AlertTitle>
+                    <AlertDescription>
+                      {failed.map((t) => (
+                        <div key={t.id ?? t.title} className="mt-1">
+                          <p>
+                            {t.title} (by {t.deadline}): {t.conflictReason}
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-2">
+                            {t.fixes?.map((f) => (
+                              <Button key={f.label} variant="outline" size="xs" onClick={() => applyFix(t.id, f)}>
+                                {f.kind === "backup" ? "I have backup power" : f.kind === "deadline" ? `Deadline ${f.deadline}` : `${f.duration} min`}
+                              </Button>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </AlertDescription>
+                  </Alert>
+                )}
+                <ul className="divide-y rounded-md border">
+                  {placed.map((t, i) => (
+                    <li key={t.id ?? i} className="flex items-center justify-between gap-3 p-3">
+                      <div>
+                        <p className="text-sm font-medium">{t.title}</p>
+                        <p className="text-xs text-muted-foreground">
+                          {t.duration} min, due {t.deadline}
+                          {t.electricityRequired ? "" : ", no power needed"}
+                        </p>
+                        {t.note && <p className="text-xs text-muted-foreground">{t.note}</p>}
+                        {t.electricityRequired && activeForecast && !t.onBackup && slotRisk(activeForecast, t.startTime, t.endTime) >= 0.3 && (
+                          <p className="text-xs text-muted-foreground">
+                            About {Math.round(slotRisk(activeForecast, t.startTime, t.endTime) * 100)}% of past days had an outage at this time{usingSample ? " (sample data)" : ""}.
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {t.auto && <Badge variant="outline">added by agent</Badge>}
+                        <Badge variant={t.priority === "high" ? "default" : "secondary"}>{t.priority}</Badge>
+                        <span className="text-sm tabular-nums">
+                          {t.startTime}–{t.endTime}
+                        </span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </CardContent>
+        </Card>
       </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>What the agent did</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <AgentTrace steps={trace} />
+        </CardContent>
+      </Card>
     </main>
   );
 }
